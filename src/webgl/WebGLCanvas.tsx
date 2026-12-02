@@ -17,10 +17,10 @@ attribute vec2 a_position;
 uniform vec4 u_box;
 uniform vec2 u_resolution;
 void main() {
-  vec2 uv = a_position * 0.5 + 0.5;
-  vec2 pixel_pos = u_box.xy + uv * u_box.zw;
-  vec2 clip_pos = (pixel_pos / u_resolution) * 2.0 - 1.0;
-  gl_Position = vec4(clip_pos.x, -clip_pos.y, 0.0, 1.0);
+	vec2 uv = a_position * 0.5 + 0.5;
+	vec2 pixel_pos = u_box.xy + uv * u_box.zw;
+	vec2 clip_pos = (pixel_pos / u_resolution) * 2.0 - 1.0;
+	gl_Position = vec4(clip_pos.x, -clip_pos.y, 0.0, 1.0);
 }
 `;
 
@@ -64,25 +64,288 @@ const parseZIndex = (value: string): number => {
 	return Number.isFinite(z) ? z : 0;
 };
 
+const MODAL_BASE_Z = 1000;
+
+interface ActiveModalCutout {
+	rect: DOMRect;
+	radii: [number, number, number, number];
+	zIndex: number;
+}
+
+function buildInverseRoundedRectPath(
+	outerW: number,
+	outerH: number,
+	x: number,
+	y: number,
+	w: number,
+	h: number,
+	radii: [number, number, number, number]
+): string {
+	const maxR = Math.max(0, Math.min(w / 2, h / 2));
+	const rTL = Math.min(Math.max(0, radii[0]), maxR);
+	const rTR = Math.min(Math.max(0, radii[1]), maxR);
+	const rBR = Math.min(Math.max(0, radii[2]), maxR);
+	const rBL = Math.min(Math.max(0, radii[3]), maxR);
+
+	const pad = 24;
+	const ox1 = -pad;
+	const oy1 = -pad;
+	const ox2 = Math.max(outerW, x + w) + pad;
+	const oy2 = Math.max(outerH, y + h) + pad;
+
+	const f = (n: number) => n.toFixed(2);
+
+	const outer = `M ${f(ox1)} ${f(oy1)} L ${f(ox2)} ${f(oy1)} L ${f(ox2)} ${f(oy2)} L ${f(ox1)} ${f(oy2)} Z`;
+
+	const parts: string[] = [];
+	parts.push(`M ${f(x + rTL)} ${f(y)}`);
+	if (rTL > 0.5) {
+		parts.push(`A ${f(rTL)} ${f(rTL)} 0 0 0 ${f(x)} ${f(y + rTL)}`);
+	}
+	parts.push(`L ${f(x)} ${f(y + h - rBL)}`);
+	if (rBL > 0.5) {
+		parts.push(`A ${f(rBL)} ${f(rBL)} 0 0 0 ${f(x + rBL)} ${f(y + h)}`);
+	}
+	parts.push(`L ${f(x + w - rBR)} ${f(y + h)}`);
+	if (rBR > 0.5) {
+		parts.push(`A ${f(rBR)} ${f(rBR)} 0 0 0 ${f(x + w)} ${f(y + h - rBR)}`);
+	}
+	parts.push(`L ${f(x + w)} ${f(y + rTR)}`);
+	if (rTR > 0.5) {
+		parts.push(`A ${f(rTR)} ${f(rTR)} 0 0 0 ${f(x + w - rTR)} ${f(y)}`);
+	}
+	parts.push("Z");
+
+	return `path("${outer} ${parts.join(" ")}")`;
+}
+
+const clippedDomTargets = new Set<HTMLElement>();
+
+function syncDomModalCutout(
+	cutout: ActiveModalCutout | null,
+	fastRectOnly: boolean
+) {
+	const clearAll = () => {
+		for (const el of clippedDomTargets) {
+			el.style.clipPath = "";
+			(el.style as any).webkitClipPath = "";
+		}
+		clippedDomTargets.clear();
+	};
+
+	if (
+		!cutout ||
+		cutout.rect.width <= 1 ||
+		cutout.rect.height <= 1 ||
+		cutout.rect.top >= window.innerHeight - 1 ||
+		cutout.rect.bottom <= 1
+	) {
+		if (clippedDomTargets.size > 0) clearAll();
+		return;
+	}
+
+	const targets: HTMLElement[] = [];
+	const rootEl = document.getElementById("root");
+	if (rootEl) {
+		targets.push(rootEl);
+	} else {
+		for (const child of Array.from(document.body.children)) {
+			if (!(child instanceof HTMLElement)) continue;
+			if (
+				child.tagName === "CANVAS" ||
+				child.tagName === "SCRIPT" ||
+				child.tagName === "STYLE" ||
+				child.dataset.mdsModalRoot === "true" ||
+				child.dataset.mdsOverlay === "true" ||
+				child.dataset.mdsIgnoreCutout === "true"
+			) {
+				continue;
+			}
+			targets.push(child);
+		}
+	}
+
+	for (const el of targets) {
+		const elRect = el.getBoundingClientRect();
+
+		let clipVal: string;
+		if (fastRectOnly) {
+			const bottomCut = Math.max(0, elRect.bottom - cutout.rect.top);
+			clipVal =
+				bottomCut > 0.5
+					? `inset(0px 0px ${bottomCut.toFixed(1)}px 0px)`
+					: "";
+		} else {
+			const relX = cutout.rect.left - elRect.left;
+			const relY = cutout.rect.top - elRect.top;
+			const outerW = Math.max(
+				elRect.width,
+				el.scrollWidth,
+				window.innerWidth
+			);
+			const outerH = Math.max(
+				elRect.height,
+				el.scrollHeight,
+				window.innerHeight
+			);
+
+			clipVal = buildInverseRoundedRectPath(
+				outerW,
+				outerH,
+				relX,
+				relY,
+				cutout.rect.width,
+				cutout.rect.height,
+				cutout.radii
+			);
+		}
+
+		el.style.clipPath = clipVal;
+		(el.style as any).webkitClipPath = clipVal;
+		if (clipVal) {
+			clippedDomTargets.add(el);
+		} else {
+			clippedDomTargets.delete(el);
+		}
+	}
+}
+
 let isLayoutDirty = true;
 let isStyleDirty = true;
 let isPageTransitionActive = false;
+let isModalAnimating = false;
 let globalCanvasMounted = false;
 
 const syncAllWidgetLayouts = (
 	canvas: HTMLCanvasElement,
-	canvasRect: DOMRect
-) => {
-	if (canvasRect.width === 0 || canvasRect.height === 0) return;
+	canvasRect: DOMRect,
+	fastModalOnly: boolean
+): ActiveModalCutout | null => {
+	if (canvasRect.width === 0 || canvasRect.height === 0) return null;
 
 	const scaleX = canvas.width / canvasRect.width;
 	const scaleY = canvas.height / canvasRect.height;
 
-	const globalSyncRequired = isLayoutDirty || isPageTransitionActive;
+	let activeModalCutout: ActiveModalCutout | null = null;
+	for (const widget of widgetRegistry.values()) {
+		if (widget.type !== "mobileModal") continue;
+		const modalNode = widget.ref.current;
+		if (!modalNode) continue;
+
+		if (!widget.payload._radius || !fastModalOnly) {
+			const mStyle = window.getComputedStyle(modalNode);
+			if (mStyle.display === "none") continue;
+			widget.payload._radius = [
+				parseFloat(mStyle.borderTopLeftRadius) || 0,
+				parseFloat(mStyle.borderTopRightRadius) || 0,
+				parseFloat(mStyle.borderBottomRightRadius) || 0,
+				parseFloat(mStyle.borderBottomLeftRadius) || 0,
+			];
+		}
+
+		const mRect = modalNode.getBoundingClientRect();
+		if (
+			mRect.width > 1 &&
+			mRect.height > 1 &&
+			mRect.top < window.innerHeight
+		) {
+			activeModalCutout = {
+				rect: mRect,
+				radii: widget.payload._radius as [
+					number,
+					number,
+					number,
+					number,
+				],
+				zIndex: MODAL_BASE_Z + 1,
+			};
+		}
+	}
+
+	const globalSyncRequired =
+		!fastModalOnly &&
+		(isLayoutDirty || isPageTransitionActive || activeModalCutout !== null);
 
 	for (const widget of widgetRegistry.values()) {
 		const node = widget.ref.current;
 		if (!node) continue;
+
+		const isModalPanel =
+			widget.type === "mobileModal" ||
+			node.dataset?.mdsModalPanel === "true";
+		const isInsideModal =
+			!isModalPanel &&
+			Boolean(node.closest?.('[data-mds-modal-panel="true"]'));
+
+		if (fastModalOnly && !isModalPanel && !isInsideModal) {
+			const cachedRect = widget.payload._lastCssRect as
+				| DOMRect
+				| undefined;
+			const baseOp =
+				typeof widget.payload._baseOpacity === "number"
+					? widget.payload._baseOpacity
+					: widget.layout.opacity ?? 1;
+
+			if (cachedRect && activeModalCutout) {
+				const mr = activeModalCutout.rect;
+				const topRadius = Math.max(
+					activeModalCutout.radii[0],
+					activeModalCutout.radii[1]
+				);
+				const hiddenUnderModal =
+					cachedRect.top >= mr.top + topRadius &&
+					cachedRect.bottom <= mr.bottom &&
+					cachedRect.left >= mr.left &&
+					cachedRect.right <= mr.right;
+				widget.layout.opacity = hiddenUnderModal ? 0.0 : baseOp;
+			} else {
+				widget.layout.opacity = baseOp;
+			}
+			continue;
+		}
+
+		if (fastModalOnly && (isModalPanel || isInsideModal)) {
+			const rect = node.getBoundingClientRect();
+			widget.payload._lastCssRect = rect;
+			widget.layout.opacity = 1.0;
+			widget.payload._baseOpacity = 1.0;
+
+			if (!widget.payload._radius) {
+				const style = window.getComputedStyle(node);
+				widget.payload._radius = [
+					parseFloat(style.borderTopLeftRadius) || 0,
+					parseFloat(style.borderTopRightRadius) || 0,
+					parseFloat(style.borderBottomRightRadius) || 0,
+					parseFloat(style.borderBottomLeftRadius) || 0,
+				];
+				const cssZ = parseZIndex(style.zIndex);
+				widget.layout.zIndex = isModalPanel
+					? MODAL_BASE_Z + 1
+					: MODAL_BASE_Z + 2 + Math.max(0, cssZ);
+			}
+
+			widget.layout.x = (rect.left - canvasRect.left) * scaleX;
+			widget.layout.y = (rect.top - canvasRect.top) * scaleY;
+			widget.layout.width = rect.width * scaleX;
+			widget.layout.height = rect.height * scaleY;
+
+			const baseW = widget.payload._baseWidth || node.offsetWidth;
+			widget.payload._baseWidth = baseW;
+			const visualScale =
+				baseW > 0 ? (rect.width / baseW) * scaleX : scaleX;
+			widget.layout.visualScale = visualScale;
+
+			const maxRadius =
+				Math.min(widget.layout.width, widget.layout.height) / 2.0;
+			const r = widget.payload._radius;
+			widget.layout.radius = [
+				Math.min(r[0] * visualScale, maxRadius),
+				Math.min(r[1] * visualScale, maxRadius),
+				Math.min(r[2] * visualScale, maxRadius),
+				Math.min(r[3] * visualScale, maxRadius),
+			];
+			continue;
+		}
 
 		const isWidgetInteracting =
 			widget.mouse.hover > 0 || widget.mouse.click > 0;
@@ -97,17 +360,28 @@ const syncAllWidgetLayouts = (
 
 			const style = window.getComputedStyle(node);
 
-			if (widget.payload._radius === undefined || isStyleDirty) {
+			if (
+				widget.payload._radius === undefined ||
+				isStyleDirty ||
+				isModalPanel ||
+				isInsideModal
+			) {
 				widget.payload._radius = [
 					parseFloat(style.borderTopLeftRadius) || 0,
 					parseFloat(style.borderTopRightRadius) || 0,
 					parseFloat(style.borderBottomRightRadius) || 0,
 					parseFloat(style.borderBottomLeftRadius) || 0,
 				];
-				widget.layout.zIndex = parseZIndex(style.zIndex);
+				const cssZ = parseZIndex(style.zIndex);
+				widget.layout.zIndex = isModalPanel
+					? MODAL_BASE_Z + 1
+					: isInsideModal
+						? MODAL_BASE_Z + 2 + Math.max(0, cssZ)
+						: cssZ;
 			}
 
 			const rect = node.getBoundingClientRect();
+			widget.payload._lastCssRect = rect;
 			const centerX = rect.left + rect.width / 2;
 			const centerY = rect.top + rect.height / 2;
 
@@ -120,6 +394,8 @@ const syncAllWidgetLayouts = (
 			) {
 				isCovered = true;
 			} else if (
+				!isModalPanel &&
+				!isInsideModal &&
 				centerX >= 0 &&
 				centerY >= 0 &&
 				centerX <= window.innerWidth &&
@@ -128,7 +404,26 @@ const syncAllWidgetLayouts = (
 				if (wasAutoHidden) {
 					node.style.visibility = "";
 				}
-				const topEl = document.elementFromPoint(centerX, centerY);
+
+				const stack = document.elementsFromPoint(centerX, centerY);
+				const topEl = stack.find((el) => {
+					const htmlEl = el as HTMLElement;
+					if (
+						htmlEl.dataset?.mdsOverlay === "true" ||
+						htmlEl.closest?.('[data-mds-overlay="true"]')
+					) {
+						return false;
+					}
+					if (
+						htmlEl.dataset?.mdsModalRoot === "true" ||
+						htmlEl.dataset?.mdsModalPanel === "true" ||
+						htmlEl.closest?.('[data-mds-modal-root="true"]')
+					) {
+						return false;
+					}
+					return true;
+				});
+
 				if (topEl) {
 					isCovered =
 						topEl !== node &&
@@ -159,11 +454,9 @@ const syncAllWidgetLayouts = (
 				node.style.visibility = "hidden";
 				widget.payload._autoHidden = true;
 				widget.layout.opacity = 0;
-			} else {
-				if (wasAutoHidden) {
-					node.style.visibility = "";
-					widget.payload._autoHidden = false;
-				}
+			} else if (wasAutoHidden) {
+				node.style.visibility = "";
+				widget.payload._autoHidden = false;
 			}
 
 			let opacity = isCovered ? 0.0 : 1.0;
@@ -171,14 +464,35 @@ const syncAllWidgetLayouts = (
 				const nodeOp = parseFloat(style.opacity);
 				if (!isNaN(nodeOp)) opacity *= nodeOp;
 
-				const fadeNode = node.closest(".gl-fade") as HTMLElement;
-				if (fadeNode && fadeNode !== node) {
-					const fadeOp = parseFloat(
-						window.getComputedStyle(fadeNode).opacity
-					);
-					if (!isNaN(fadeOp)) opacity *= fadeOp;
+				if (!isModalPanel && !isInsideModal) {
+					const fadeNode = node.closest(".gl-fade") as HTMLElement;
+					if (fadeNode && fadeNode !== node) {
+						const fadeOp = parseFloat(
+							window.getComputedStyle(fadeNode).opacity
+						);
+						if (!isNaN(fadeOp)) opacity *= fadeOp;
+					}
 				}
 			}
+
+			widget.payload._baseOpacity = opacity;
+
+			if (!isModalPanel && !isInsideModal && activeModalCutout) {
+				const mr = activeModalCutout.rect;
+				const topRadius = Math.max(
+					activeModalCutout.radii[0],
+					activeModalCutout.radii[1]
+				);
+				if (
+					rect.top >= mr.top + topRadius &&
+					rect.bottom <= mr.bottom &&
+					rect.left >= mr.left &&
+					rect.right <= mr.right
+				) {
+					opacity = 0.0;
+				}
+			}
+
 			widget.layout.opacity = opacity;
 
 			widget.layout.x = (rect.left - canvasRect.left) * scaleX;
@@ -239,18 +553,36 @@ const syncAllWidgetLayouts = (
 		}
 	}
 
-	isLayoutDirty = false;
-	isStyleDirty = false;
+	syncDomModalCutout(activeModalCutout, fastModalOnly);
+
+	if (!fastModalOnly) {
+		isLayoutDirty = false;
+		isStyleDirty = false;
+	}
+	return activeModalCutout;
 };
 
 type RenderItem = { widget: WidgetInstance; def: LayerDefinition };
 
 let forceRenderRef = (durationMs?: number, isGlobalTransition?: boolean) => {};
+let renderNowRef = (forceFullSync?: boolean) => {};
+
 export const forceWebGLRender = (
 	durationMs?: number,
 	isGlobalTransition?: boolean
 ) => {
 	forceRenderRef(durationMs, isGlobalTransition);
+};
+
+export const setModalAnimationActive = (active: boolean) => {
+	isModalAnimating = active;
+	if (!active) {
+		isLayoutDirty = true;
+	}
+};
+
+export const renderWebGLNow = (forceFullSync = false) => {
+	renderNowRef(forceFullSync);
 };
 
 let activeCanvasId: string | null = null;
@@ -326,7 +658,7 @@ export const WebGLCanvas = () => {
 			return program;
 		};
 
-		const renderFrame = () => {
+		const renderFrame = (forceFullSync = false) => {
 			const dpr = window.devicePixelRatio || 1;
 			const canvasRect = canvas.getBoundingClientRect();
 
@@ -341,12 +673,22 @@ export const WebGLCanvas = () => {
 				isLayoutDirty = true;
 			}
 
-			syncAllWidgetLayouts(canvas, canvasRect);
+			const fastModalOnly = isModalAnimating && !forceFullSync;
+			if (forceFullSync) {
+				isLayoutDirty = true;
+			}
+
+			const activeModalCutout = syncAllWidgetLayouts(
+				canvas,
+				canvasRect,
+				fastModalOnly
+			);
 
 			const items: RenderItem[] = [];
 			for (const widget of widgetRegistry.values()) {
 				const def = layerDefinitions.get(widget.type);
 				if (!def) continue;
+				if ((widget.layout.opacity ?? 1) <= 0.001) continue;
 				items.push({ widget, def });
 			}
 
@@ -376,8 +718,41 @@ export const WebGLCanvas = () => {
 			gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 			gl.enable(gl.SCISSOR_TEST);
 
+			const scaleX = canvas.width / canvasRect.width;
+			const scaleY = canvas.height / canvasRect.height;
+			let modalInteriorCleared = false;
+
 			for (const item of items) {
 				const { widget, def } = item;
+
+				if (
+					!modalInteriorCleared &&
+					activeModalCutout &&
+					(widget.layout.zIndex ?? 0) >= activeModalCutout.zIndex
+				) {
+					modalInteriorCleared = true;
+					const mr = activeModalCutout.rect;
+					const rTop = Math.max(
+						activeModalCutout.radii[0],
+						activeModalCutout.radii[1]
+					);
+					const cutTopCss = Math.max(canvasRect.top, mr.top + rTop);
+					const cutBottomCss = Math.min(canvasRect.bottom, mr.bottom);
+					const cutHeightCss = cutBottomCss - cutTopCss;
+					if (cutHeightCss > 1 && mr.width > 1) {
+						const cx = Math.round(
+							(mr.left - canvasRect.left) * scaleX
+						);
+						const cyTop = Math.round(
+							(cutTopCss - canvasRect.top) * scaleY
+						);
+						const cw = Math.round(mr.width * scaleX);
+						const ch = Math.round(cutHeightCss * scaleY);
+						gl.scissor(cx, targetH - (cyTop + ch), cw, ch);
+						gl.clearColor(0, 0, 0, 0);
+						gl.clear(gl.COLOR_BUFFER_BIT);
+					}
+				}
 
 				const clip = (widget.layout as any).clip;
 				if (clip) {
@@ -423,16 +798,13 @@ export const WebGLCanvas = () => {
 
 		let renderRequested = false;
 		let animationActiveUntil = 0;
-		let activeAnimationsCount = 0;
 
 		const performRender = () => {
 			renderRequested = false;
-			renderFrame();
+			if (isModalAnimating) return;
+			renderFrame(false);
 
-			if (
-				activeAnimationsCount > 0 ||
-				performance.now() < animationActiveUntil
-			) {
+			if (performance.now() < animationActiveUntil) {
 				requestRender();
 			} else {
 				isPageTransitionActive = false;
@@ -440,30 +812,39 @@ export const WebGLCanvas = () => {
 		};
 
 		const requestRender = () => {
-			if (!renderRequested) {
+			if (!renderRequested && !isModalAnimating) {
 				renderRequested = true;
 				requestAnimationFrame(performRender);
 			}
 		};
 
 		const markLayoutDirty = () => {
+			if (isModalAnimating) return;
 			isLayoutDirty = true;
 			requestRender();
 		};
 		const markStyleDirty = () => {
+			if (isModalAnimating) return;
 			isStyleDirty = true;
 			markLayoutDirty();
 		};
 
 		setRegistryChangeListener(() => {
-			forceRenderRef(500, true);
+			if (!isModalAnimating) {
+				forceRenderRef(500, true);
+			}
 		});
 
 		forceRenderRef = (durationMs = 350, isGlobalTransition = true) => {
+			if (isModalAnimating) return;
 			animationActiveUntil = performance.now() + durationMs;
 			isPageTransitionActive = isGlobalTransition;
 			if (isGlobalTransition) isLayoutDirty = true;
 			requestRender();
+		};
+
+		renderNowRef = (forceFullSync = false) => {
+			renderFrame(forceFullSync);
 		};
 
 		(window as any).forceWebGLRender = forceRenderRef;
@@ -474,6 +855,7 @@ export const WebGLCanvas = () => {
 		});
 
 		const mutationObserver = new MutationObserver(() => {
+			if (isModalAnimating) return;
 			markLayoutDirty();
 		});
 		mutationObserver.observe(document.body, {
@@ -490,6 +872,8 @@ export const WebGLCanvas = () => {
 		const t3 = setTimeout(() => forceRenderRef(200, true), 800);
 
 		return () => {
+			isModalAnimating = false;
+			syncDomModalCutout(null, false);
 			window.removeEventListener("resize", markStyleDirty);
 			window.removeEventListener("scroll", markLayoutDirty, true);
 			mutationObserver.disconnect();
@@ -499,6 +883,7 @@ export const WebGLCanvas = () => {
 			setRegistryChangeListener(() => {});
 			delete (window as any).forceWebGLRender;
 			forceRenderRef = () => {};
+			renderNowRef = () => {};
 		};
 	}, [isPrimary]);
 
